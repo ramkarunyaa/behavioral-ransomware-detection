@@ -1,10 +1,13 @@
-"""Graduated automated containment engine with strict PID safety guards."""
+"""Cross-platform graduated automated containment engine with strict PID safety guards.
+
+Works on Windows (psutil NtSuspendProcess/TerminateProcess), macOS, and Linux (SIGSTOP/SIGKILL).
+"""
 
 from __future__ import annotations
 
 import json
 import os
-import signal
+import stat
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set
@@ -15,6 +18,7 @@ import config
 
 PROTECTED_PROCESS_NAMES = frozenset(
     {
+        # macOS / Linux core processes
         "launchd",
         "kernel_task",
         "windowserver",
@@ -30,13 +34,34 @@ PROTECTED_PROCESS_NAMES = frozenset(
         "code",
         "antigravity",
         "streamlit",
+        # Windows core processes
+        "system",
+        "system idle process",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "svchost.exe",
+        "winlogon.exe",
+        "explorer.exe",
+        "dwm.exe",
+        "taskmgr.exe",
+        "windowsterminal.exe",
+        "code.exe",
+        "msmpeng.exe",
+        "wazuh-agent.exe",
     }
 )
 
+_MIN_USER_PID = 5 if os.name == "nt" else 2  # Protect Windows System (PID 4) and POSIX init (PID 1)
+
 
 def _protected_pids() -> Set[int]:
-    """Return PIDs that must NEVER be suspended or terminated (self, ancestors, PID <= 1)."""
+    """Return PIDs that must NEVER be suspended or terminated (self, ancestors, system)."""
     pids = {0, 1, os.getpid(), os.getppid()}
+    if os.name == "nt":
+        pids.add(4)
     try:
         proc = psutil.Process(os.getpid())
         for parent in proc.parents():
@@ -47,11 +72,11 @@ def _protected_pids() -> Set[int]:
 
 
 def is_safe_target_pid(pid: Optional[int], extra_protected: Optional[Set[int]] = None) -> tuple[bool, str]:
-    """Validate that `pid` is alive and safe to signal."""
+    """Validate that `pid` is alive and safe to suspend or terminate."""
     if pid is None:
         return False, "No PID attributed"
     protected = _protected_pids() | (extra_protected or set())
-    if pid in protected or pid <= 1:
+    if pid in protected or pid < _MIN_USER_PID:
         return False, f"PID {pid} is protected (self/ancestor/system)"
     try:
         proc = psutil.Process(pid)
@@ -59,7 +84,7 @@ def is_safe_target_pid(pid: Optional[int], extra_protected: Optional[Set[int]] =
         if name in PROTECTED_PROCESS_NAMES:
             return False, f"Process '{name}' (PID {pid}) is on protected allowlist"
         cmdline = " ".join(proc.cmdline()).lower()
-        if "streamlit" in cmdline or "monitor.watcher" in cmdline or "monitor/watcher.py" in cmdline:
+        if "streamlit" in cmdline or "monitor.watcher" in cmdline or "monitor/watcher.py" in cmdline or "monitor\\watcher.py" in cmdline:
             return False, f"Process PID {pid} is part of monitor/dashboard"
         return True, f"Verified target '{proc.name()}' (PID {pid})"
     except psutil.NoSuchProcess:
@@ -77,9 +102,11 @@ def append_jsonl(path: Path, record: Dict) -> None:
 def protect_remaining_sandbox_files(sandbox_dir: Path) -> List[str]:
     """Make remaining non-encrypted files read-only inside the sandbox directory only."""
     resolved = sandbox_dir.resolve()
-    if resolved != config.ALLOWED_SANDBOX_ROOT and config.ALLOWED_SANDBOX_ROOT not in resolved.parents:
+    allowed = config.ALLOWED_SANDBOX_ROOT
+    if resolved != allowed and allowed not in resolved.parents:
         return []
     locked: List[str] = []
+    ro_mode = stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH
     for p in resolved.rglob("*"):
         if not p.is_file():
             continue
@@ -87,7 +114,7 @@ def protect_remaining_sandbox_files(sandbox_dir: Path) -> List[str]:
         if any(lower.endswith(ext) for ext in config.SUSPICIOUS_EXTENSIONS):
             continue
         try:
-            os.chmod(p, 0o444)
+            os.chmod(p, ro_mode)
             locked.append(p.name)
         except OSError:
             continue
@@ -97,13 +124,15 @@ def protect_remaining_sandbox_files(sandbox_dir: Path) -> List[str]:
 def restore_sandbox_permissions(sandbox_dir: Path = config.SANDBOX_DIR) -> int:
     """Restore writable permissions on sandbox files after a containment demo."""
     resolved = sandbox_dir.resolve()
-    if resolved != config.ALLOWED_SANDBOX_ROOT and config.ALLOWED_SANDBOX_ROOT not in resolved.parents:
+    allowed = config.ALLOWED_SANDBOX_ROOT
+    if resolved != allowed and allowed not in resolved.parents:
         return 0
     restored = 0
+    rw_mode = stat.S_IREAD | stat.S_IWRITE | stat.S_IRGRP | stat.S_IROTH
     for p in resolved.rglob("*"):
         if p.is_file():
             try:
-                os.chmod(p, 0o644)
+                os.chmod(p, rw_mode)
                 restored += 1
             except OSError:
                 continue
@@ -123,7 +152,7 @@ def execute_containment(
     log_path: Path = config.CONTAINMENT_LOG,
     extra_protected: Optional[Set[int]] = None,
 ) -> Dict:
-    """Execute graduated containment (`ALLOW`, `ALERT`, `SUSPEND`, `KILL`) safely."""
+    """Execute graduated containment (`ALLOW`, `ALERT`, `SUSPEND`, `KILL`) safely cross-platform."""
     t_start = time.perf_counter()
     now = time.time()
     result: Dict = {
@@ -160,23 +189,23 @@ def execute_containment(
                 proc = psutil.Process(pid)
                 result["process_name"] = proc.name()
                 if action == "KILL" and kill_on_high:
-                    # Immediate suspend first to halt writes, then terminate
-                    os.kill(pid, signal.SIGSTOP)
-                    os.kill(pid, signal.SIGKILL)
-                    result["executed_action"] = "SIGSTOP+SIGKILL"
+                    # Suspend first to halt writes immediately, then terminate
+                    proc.suspend()
+                    proc.kill()
+                    result["executed_action"] = "SUSPEND+KILL"
                     result["status"] = "CONTAINED"
                     result["details"] = f"Suspended and terminated PID {pid} ({proc.name()})."
                 else:
-                    os.kill(pid, signal.SIGSTOP)
-                    result["executed_action"] = "SIGSTOP"
+                    proc.suspend()
+                    result["executed_action"] = "SUSPEND"
                     result["status"] = "SUSPENDED"
                     result["details"] = f"Suspended PID {pid} ({proc.name()}) pending review."
-            except ProcessLookupError:
+            except (psutil.NoSuchProcess, ProcessLookupError):
                 result["status"] = "EXITED"
-                result["details"] = f"PID {pid} exited before signal delivery."
-            except PermissionError as exc:
+                result["details"] = f"PID {pid} exited before containment."
+            except (psutil.AccessDenied, PermissionError) as exc:
                 result["status"] = "ERROR"
-                result["details"] = f"Permission denied signalling PID {pid}: {exc}"
+                result["details"] = f"Permission denied containing PID {pid}: {exc}"
 
         if lock_files and action == "KILL":
             locked = protect_remaining_sandbox_files(sandbox_dir)
@@ -194,9 +223,9 @@ def resume_process(pid: int) -> tuple[bool, str]:
     if not safe:
         return False, msg
     try:
-        os.kill(pid, signal.SIGCONT)
-        return True, f"Resumed PID {pid} (SIGCONT)."
-    except (ProcessLookupError, PermissionError) as exc:
+        psutil.Process(pid).resume()
+        return True, f"Resumed PID {pid}."
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError) as exc:
         return False, str(exc)
 
 
@@ -205,7 +234,7 @@ def terminate_process(pid: int) -> tuple[bool, str]:
     if not safe:
         return False, msg
     try:
-        os.kill(pid, signal.SIGKILL)
-        return True, f"Terminated PID {pid} (SIGKILL)."
-    except (ProcessLookupError, PermissionError) as exc:
+        psutil.Process(pid).kill()
+        return True, f"Terminated PID {pid}."
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError) as exc:
         return False, str(exc)

@@ -76,8 +76,8 @@ ALERT_COOLDOWN_SECONDS = 5.0
 
 # Graduated risk score thresholds (0-100 scale)
 RISK_LOW_THRESHOLD = 30
-RISK_MEDIUM_THRESHOLD = 55    # Suspends process (SIGSTOP) when auto-containment enabled
-RISK_HIGH_THRESHOLD = 75      # Terminates process (SIGKILL) + quarantines evidence
+RISK_MEDIUM_THRESHOLD = 55    # Suspends process (SIGSTOP / NtSuspendProcess) when auto-containment enabled
+RISK_HIGH_THRESHOLD = 75      # Terminates process (suspend + kill) + locks remaining sandbox files
 
 # Default containment settings
 DEFAULT_AUTO_CONTAIN = True

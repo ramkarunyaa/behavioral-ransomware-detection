@@ -26,6 +26,10 @@ from monitor.engine import CorrelationEngine, FileEvent
 from monitor.entropy import file_entropy
 
 
+def _norm_path(p: str | Path) -> str:
+    return os.path.normcase(str(Path(p).resolve()))
+
+
 def _read_simulator_heartbeat(
     sandbox_dir: Path, heartbeat_path: Path = config.SIM_HEARTBEAT_LOG
 ) -> Optional[Dict]:
@@ -34,8 +38,8 @@ def _read_simulator_heartbeat(
     try:
         data = json.loads(heartbeat_path.read_text(encoding="utf-8"))
         pid = int(data.get("pid", 0))
-        hb_sandbox = Path(data.get("sandbox_dir", "")).resolve()
-        if pid <= 1 or hb_sandbox != sandbox_dir.resolve():
+        hb_sandbox = _norm_path(data.get("sandbox_dir", ""))
+        if pid <= 1 or hb_sandbox != _norm_path(sandbox_dir):
             return None
         if time.time() - float(data.get("updated_at", 0)) > 15.0:
             return None
@@ -64,15 +68,16 @@ def attribute_pid(
         except psutil.Error:
             return pid, hb.get("profile", "simulator")
 
-    target_resolved = str(Path(file_path).resolve())
-    sandbox_prefix = str(sandbox_dir.resolve())
+    target_resolved = _norm_path(file_path)
+    sandbox_prefix = _norm_path(sandbox_dir)
     self_pid = os.getpid()
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             if proc.info["pid"] == self_pid:
                 continue
             for open_f in proc.open_files():
-                if open_f.path == target_resolved or open_f.path.startswith(sandbox_prefix):
+                open_norm = os.path.normcase(open_f.path)
+                if open_norm == target_resolved or open_norm.startswith(sandbox_prefix):
                     return proc.info["pid"], proc.info["name"]
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
@@ -128,6 +133,7 @@ class RansomwareMonitor:
         self._observer: Optional[Observer] = None
         self._lock = threading.Lock()
         self._contained_pids: set[int] = set()
+        self._primed_mtimes: Dict[str, float] = {}
         self.running = False
 
     def prime_baselines(self) -> int:
@@ -139,6 +145,10 @@ class RansomwareMonitor:
                 ent = file_entropy(p)
                 if ent is not None:
                     self.engine.register_baseline(p, ent)
+                    try:
+                        self._primed_mtimes[_norm_path(p)] = p.stat().st_mtime_ns
+                    except OSError:
+                        pass
                     count += 1
         return count
 
@@ -148,6 +158,17 @@ class RansomwareMonitor:
         name = Path(dest_path or src_path).name
         if name in (".DS_Store", ".monitor.pid") or name.endswith(".swp"):
             return
+
+        # Skip stale OS notifications (e.g. delayed macOS FSEvents) for files unchanged since priming
+        if event_type in ("created", "modified") and dest_path is None:
+            norm_src = _norm_path(src_path)
+            primed_mtime = self._primed_mtimes.get(norm_src)
+            if primed_mtime is not None:
+                try:
+                    if Path(src_path).stat().st_mtime_ns <= primed_mtime:
+                        return
+                except OSError:
+                    pass
 
         # Skip events produced explicitly by sandbox seeding
         hb = _read_simulator_heartbeat(self.sandbox_dir, self.heartbeat_log)
@@ -191,6 +212,11 @@ class RansomwareMonitor:
                 return
 
             append_jsonl(self.alerts_log, decision.to_dict())
+            print(
+                f"[ALERT] {decision.severity} risk={decision.risk_score} action={decision.recommended_action} "
+                f"pid={pid} file={name} | {decision.summary}",
+                flush=True,
+            )
 
             if decision.recommended_action in ("SUSPEND", "KILL"):
                 if pid is not None and pid in self._contained_pids:
@@ -206,6 +232,11 @@ class RansomwareMonitor:
                     lock_files=self.lock_files,
                     sandbox_dir=self.sandbox_dir,
                     log_path=self.containment_log,
+                )
+                print(
+                    f"[CONTAIN] status={res['status']} exec={res['executed_action']} "
+                    f"pid={pid} latency={res['containment_latency_ms']}ms | {res['details']}",
+                    flush=True,
                 )
                 if pid is not None and res["status"] in ("CONTAINED", "SUSPENDED"):
                     self._contained_pids.add(pid)
@@ -232,8 +263,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Real-time behavioral ransomware monitor")
     parser.add_argument("--sandbox", type=Path, default=config.SANDBOX_DIR)
     parser.add_argument("--no-auto-contain", action="store_true")
-    parser.add_argument("--suspend-only", action="store_true", help="Use SIGSTOP instead of SIGKILL")
-    parser.add_argument("--no-lock", action="store_true", help="Do not chmod remaining files read-only")
+    parser.add_argument("--suspend-only", action="store_true", help="Suspend process instead of terminating")
+    parser.add_argument("--no-lock", action="store_true", help="Do not mark remaining files read-only")
     args = parser.parse_args()
 
     monitor = RansomwareMonitor(
@@ -248,7 +279,10 @@ def main() -> None:
         stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_sig)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, _handle_sig)
 
     monitor.start()
     print(

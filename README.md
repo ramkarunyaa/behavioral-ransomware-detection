@@ -36,10 +36,31 @@ ransomware_prjt/
 
 ## Quick Start
 
-Activate the project environment (created with Python 3.11):
-
+### macOS / Linux
 ```bash
+python3 -m venv .venv
 source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### Windows VM (PowerShell — Headless or Desktop)
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# Headless detection & auto-containment (no browser or web server required!)
+python -m monitor.simulator --action seed
+python -m monitor.watcher
+# In a second PowerShell window:
+python -m monitor.simulator --action run --profile lockbit
+```
+*(Containment uses `psutil.Process.suspend()` / `.kill()`, so it works natively on **Windows**, **macOS**, and **Linux** without POSIX signals.)*
+
+### Optional: Localhost-Only Dashboard
+If a GUI browser is available (or via `ssh -L 8501:localhost:8501 user@server`):
+```bash
+streamlit run dashboard/app.py --server.address 127.0.0.1
 ```
 
 ### 1. Train & Evaluate the ML Pipeline (`MLRan`)

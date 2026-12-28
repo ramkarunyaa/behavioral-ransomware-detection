@@ -140,7 +140,7 @@ def test_end_to_end_live_monitor_auto_stops_simulator(tmp_path: Path):
                 (
                     "import sys; sys.path.insert(0, '.'); "
                     f"from pathlib import Path; from monitor.simulator import run_simulation; "
-                    f"run_simulation('lockbit', Path('{sandbox_sub}'), Path('{hb_log}'), delay_override=0.3)"
+                    f"run_simulation('lockbit', Path({sandbox_sub.as_posix()!r}), Path({hb_log.as_posix()!r}), delay_override=0.3)"
                 ),
             ],
             cwd=str(ROOT_DIR),
@@ -154,7 +154,11 @@ def test_end_to_end_live_monitor_auto_stops_simulator(tmp_path: Path):
         assert alerts_log.exists()
         assert containment_log.exists()
 
-        cont_records = [json.loads(ln) for ln in containment_log.read_text().splitlines() if ln.strip()]
+        cont_records = [
+            json.loads(ln)
+            for ln in containment_log.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
         assert any(r["status"] == "CONTAINED" and r["pid"] == sim_proc.pid for r in cont_records)
 
         # Verify majority of dummy files were saved
@@ -199,7 +203,7 @@ def test_benign_simulator_triggers_zero_alerts(tmp_path: Path):
                 (
                     "import sys; sys.path.insert(0, '.'); "
                     "from pathlib import Path; from monitor.simulator import run_simulation; "
-                    f"run_simulation('benign', Path('{sandbox_sub}'), Path('{hb_log}'), delay_override=0.2)"
+                    f"run_simulation('benign', Path({sandbox_sub.as_posix()!r}), Path({hb_log.as_posix()!r}), delay_override=0.2)"
                 ),
             ],
             cwd=str(ROOT_DIR),

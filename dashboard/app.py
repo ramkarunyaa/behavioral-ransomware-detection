@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
-import signal
+import stat
 import subprocess
 import sys
 import time
@@ -133,14 +132,13 @@ def stop_monitor() -> bool:
         MONITOR_PID_FILE.unlink(missing_ok=True)
         return False
     try:
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(15):
-            if not psutil.pid_exists(pid):
-                break
-            time.sleep(0.1)
-        if psutil.pid_exists(pid):
-            os.kill(pid, signal.SIGKILL)
-    except OSError:
+        proc = psutil.Process(pid)
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except psutil.TimeoutExpired:
+            proc.kill()
+    except psutil.Error:
         pass
     MONITOR_PID_FILE.unlink(missing_ok=True)
     return True
@@ -192,7 +190,7 @@ def scan_sandbox() -> Dict:
                 "name": p.name,
                 "folder": p.parent.name,
                 "status": "ENCRYPTED (SIM)" if is_enc else "CANARY SAFE" if is_canary else "SAFE",
-                "read_only": not bool(mode & 0o200),
+                "read_only": not bool(mode & stat.S_IWRITE),
                 "size_bytes": p.stat().st_size,
             }
         )
@@ -247,7 +245,7 @@ with st.sidebar:
     kill_on_high = st.toggle(
         "Kill on CRITICAL (vs Suspend)",
         value=True,
-        help="On CRITICAL (≥75), SIGSTOP+SIGKILL. When off, only SIGSTOP (reversible).",
+        help="On CRITICAL (≥75), suspend + terminate. When off, only suspend (reversible).",
     )
     lock_files = st.toggle(
         "Lock Remaining Files Read-Only",
@@ -350,7 +348,7 @@ with tab_live:
                 if alive:
                     try:
                         if psutil.Process(hb_pid).status() == psutil.STATUS_STOPPED:
-                            state = "SUSPENDED (SIGSTOP)"
+                            state = "SUSPENDED"
                     except psutil.Error:
                         pass
                 elif state == "RUNNING":
@@ -648,10 +646,10 @@ with tab_ctrl:
     with c_left:
         manual_pid = st.number_input("Target PID (safety-guarded)", min_value=2, value=99999, step=1)
         b1, b2 = st.columns(2)
-        if b1.button("▶️ Resume PID (SIGCONT)", width="stretch"):
+        if b1.button("▶️ Resume PID", width="stretch"):
             ok, msg = resume_process(int(manual_pid))
             (st.success if ok else st.error)(msg)
-        if b2.button("💀 Terminate PID (SIGKILL)", width="stretch"):
+        if b2.button("💀 Terminate PID", width="stretch"):
             ok, msg = terminate_process(int(manual_pid))
             (st.success if ok else st.error)(msg)
     with c_right:
@@ -684,7 +682,7 @@ with tab_align:
             {"Feature": "Multi-Indicator Window", "BehaviorGuard (Base Paper)": "2-of-8 rules in 120s", "Our Implementation": "2+ distinct rules in 120s"},
             {"Feature": "Entropy Analysis", "BehaviorGuard (Base Paper)": "No", "Our Implementation": "Yes (Shannon entropy + baseline delta)"},
             {"Feature": "ML Classification & Explainability", "BehaviorGuard (Base Paper)": "Listed as Future Work", "Our Implementation": "6 binary models + ablation + drift + multi-class type"},
-            {"Feature": "Automated Containment", "BehaviorGuard (Base Paper)": "Host isolate + kill + SNS", "Our Implementation": "Graduated: ALERT → SIGSTOP → SIGKILL + read-only lock"},
+            {"Feature": "Automated Containment", "BehaviorGuard (Base Paper)": "Host isolate + kill + SNS", "Our Implementation": "Graduated: ALERT → SUSPEND → KILL + read-only lock"},
             {"Feature": "Safe Simulation", "BehaviorGuard (Base Paper)": "4 family profiles (LockBit, ALPHV, Akira, Cl0p)", "Our Implementation": "Same 4 profiles + benign control inside ./sandbox/"},
         ]
     )
